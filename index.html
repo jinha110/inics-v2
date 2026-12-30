@@ -6727,7 +6727,8 @@ function _invHeadCells(th){
     return '<th style="'+th+align+';cursor:pointer;user-select:none'+(on?';color:var(--text)':'')+'" onclick="invSortBy(\''+c[0]+'\')" title="클릭하여 정렬 · Click to sort">'+c[1]+ar+'</th>';
   }).join('');
 }
-function renderInvoiceApp(){
+function renderInvoiceApp(){ return _invCalcRun(_renderInvoiceAppCore); }
+function _renderInvoiceAppCore(){
   var box=document.getElementById('invoiceList'); if(!box) return;
   var q=((document.getElementById('invoiceSearch')||{}).value||'').trim().toLowerCase();
   // 월 필터 옵션 채우기 (선택 유지)
@@ -10759,8 +10760,26 @@ function bankUnlinkDangling(id){
 //  프로젝트·거래처 합계에서는 +|감액| / −|감액| 로 상쇄되어 순액 불변.
 function _invCreditOffsetCents(inv){ var id=String(inv&&inv.id), s=0; (state.invoices||[]).forEach(function(c){ if(c && c.creditOffsetInvId!=null && String(c.creditOffsetInvId)===id && qNum(c.total)<0) s+=Math.round(-qNum(c.total)*100); }); return s; }
 function _invCreditsOf(inv){ var id=String(inv&&inv.id); return (state.invoices||[]).filter(function(c){ return c && c.creditOffsetInvId!=null && String(c.creditOffsetInvId)===id && qNum(c.total)<0; }); }
-function _invSettledCents(inv){ _invAllocMigrateOnce(); if(inv && inv.creditOffsetInvId!=null && inv.creditOffsetInvId!=='' && qNum(inv.total)<0) return _invAmtCents(inv); var id=String(inv&&inv.id), s=0; (state.bankTxns||[]).forEach(function(t){ (t.invAllocs||[]).forEach(function(a){ if(String(a.invId)===id) s+=(+a.cents||0); }); }); s+=(+(inv&&inv.feeWriteoffCents)||0); s+=_invCreditOffsetCents(inv); return s; }
-function _invRemainingDueCents(inv){ return _invAmtCents(inv)-_invSettledCents(inv); }
+// ── 화면 1회 렌더 동안만 쓰는 잔액 집계 캐시 (2026-12 명세서 속도 개선) ──
+//  렌더 시작 시 은행라인·감액상계를 1회만 합산하고, 렌더가 끝나면 즉시 폐기한다(저장·매칭 계산은 항상 원본 기준).
+var _invCalc=null;
+function _invCalcRun(fn){
+  if(_invCalc) return fn();
+  _invAllocMigrateOnce();
+  var c={settled:{}, offset:{}, due:new Map(), open:{}};
+  (state.bankTxns||[]).forEach(function(t){ (t.invAllocs||[]).forEach(function(a){ var k=String(a.invId); c.settled[k]=(c.settled[k]||0)+(+a.cents||0); }); });
+  (state.invoices||[]).forEach(function(v){ if(v && v.creditOffsetInvId!=null && qNum(v.total)<0){ var k=String(v.creditOffsetInvId); c.offset[k]=(c.offset[k]||0)+Math.round(-qNum(v.total)*100); } });
+  _invCalc=c;
+  try{ return fn(); } finally { _invCalc=null; }
+}
+// 방향·통화별 미정산 인보이스 (잔액 큰 순 → 최근 순), 렌더당 1회만 정렬
+function _invOpenList(dir,cur){
+  var k=dir+'|'+cur; if(_invCalc.open[k]) return _invCalc.open[k];
+  return (_invCalc.open[k]=(state.invoices||[]).filter(function(v){ return v.dir===dir && (v.currency||'')===cur && _invRemainingDueCents(v)>100; })
+    .sort(function(a,b){ var d=_invRemainingDueCents(b)-_invRemainingDueCents(a); return d!==0?d:String(b.date||'').localeCompare(String(a.date||'')); }));
+}
+function _invSettledCents(inv){ _invAllocMigrateOnce(); if(inv && inv.creditOffsetInvId!=null && inv.creditOffsetInvId!=='' && qNum(inv.total)<0) return _invAmtCents(inv); var id=String(inv&&inv.id), s=0; if(_invCalc) return (_invCalc.settled[id]||0)+(+(inv&&inv.feeWriteoffCents)||0)+(_invCalc.offset[id]||0); (state.bankTxns||[]).forEach(function(t){ (t.invAllocs||[]).forEach(function(a){ if(String(a.invId)===id) s+=(+a.cents||0); }); }); s+=(+(inv&&inv.feeWriteoffCents)||0); s+=_invCreditOffsetCents(inv); return s; }
+function _invRemainingDueCents(inv){ if(_invCalc){ var d=_invCalc.due.get(inv); if(d===undefined){ d=_invAmtCents(inv)-_invSettledCents(inv); _invCalc.due.set(inv,d); } return d; } return _invAmtCents(inv)-_invSettledCents(inv); }
 function _invIsPaid(inv){ if(_invAmtCents(inv)<0) return !!(inv && inv.creditOffsetInvId!=null && inv.creditOffsetInvId!==''); return _invAmtCents(inv)>0 && _invRemainingDueCents(inv)<=100; }   // 완납(±1 VND) · 감액은 상계 지정 시 정산
 function _invPartyKey(v){ return String((v&&(v.vendor||v.buyer))||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[đĐ]/g,'D').toUpperCase().replace(/\s+/g,' ').trim(); }
 function _invCreditTargets(c){   // 상계 대상 후보: 같은 방향 · 양수 · 같은 거래처 또는 같은 프로젝트
@@ -10828,6 +10847,11 @@ function _bankInvCandidates(txn){
   var wantDir = isCredit ? 'issued' : 'received';    // 입금→발행(AR) / 출금→수취(AP)
   var remaining=_txnInvRemainingCents(txn); if(remaining<=0) return [];
   var already={}; ((txn.invAllocs)||[]).forEach(function(a){already[String(a.invId)]=1;});
+  if(_invCalc){   // 렌더 중: 정렬된 공용 목록에서 '금액 일치' 건만 앞으로 (결과 순서는 아래 정렬과 동일)
+    var hit=[], rest=[];
+    _invOpenList(wantDir, txn.currency||'').forEach(function(v){ if(already[String(v.id)]) return; (_invRemainingDueCents(v)===remaining?hit:rest).push(v); });
+    return hit.concat(rest);
+  }
   return (state.invoices||[]).filter(function(inv){
     if(inv.dir!==wantDir) return false;
     if(_invRemainingDueCents(inv)<=100) return false;         // 아직 남은 인보이스만
@@ -11475,7 +11499,8 @@ function bankDeleteSelected(){
   window.bankSel={};
   saveState(); renderBankApp(); showToast('삭제 · Deleted '+del.length+(lockedN?(' · skipped '+lockedN):''));
 }
-function renderBankList(){
+function renderBankList(){ return _invCalcRun(_renderBankListCore); }
+function _renderBankListCore(){
   var el=document.getElementById('bankList'); if(!el) return;
   var acc=(state.bankAccounts||[]).find(function(a){return a.acctNo===bankCurrentAcct;});
   if(!acc){ el.innerHTML=''; return; }
